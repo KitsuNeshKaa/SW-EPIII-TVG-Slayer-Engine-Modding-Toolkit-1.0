@@ -332,10 +332,10 @@ def parse_msh(data):
             mat_num = r.u32()
             if mat_num > 4096:
                 return None
-            presets = []
+            techs = []
             for _ in range(mat_num):
                 rec = r.raw(0x38)
-                presets.append(rec[15])
+                techs.append((rec[0], rec[15]))
             r.skip(0x20)
 
             segs = []
@@ -350,8 +350,8 @@ def parse_msh(data):
                 seg = segs[oi] if oi < len(segs) else ['']
                 fl = obj_flags[oi] if oi < len(obj_flags) else 0
                 mi = obj_mati[oi] if oi < len(obj_mati) else 0
-                pr = presets[mi] if mi < len(presets) else 1
-                obj_mat.append((sg, seg[0], seg[1:], fl, pr))
+                tc, pr = techs[mi] if mi < len(techs) else (0, 1)
+                obj_mat.append((sg, seg[0], seg[1:], tc, pr))
             base = len(materials)
             materials.extend(obj_mat)
             for sm in pending:
@@ -701,7 +701,15 @@ def classify_alpha(img):
     return 'SPECULAR'
 
 
-def make_material(name, tex_path, spec_path=None, blend=0, world=False,
+TECHNIQUE = {
+    0x0D: 'GLOW',
+    0x0E: 'TRANSPARENCY',
+    0x0F: 'ADDITIVE',
+    0x14: 'HEATHAZE',
+}
+
+
+def make_material(name, tex_path, spec_path=None, tech=0, world=False,
                   glow_power=2.0, haze_strength=0.06, shader='', preset=None,
                   force_alpha=None):
     mat = bpy.data.materials.new(name=name)
@@ -737,14 +745,9 @@ def make_material(name, tex_path, spec_path=None, blend=0, world=False,
 
     mode = force_alpha
     if mode is None:
-        if blend & 0x80:
-            if 'heathaze' in (shader or '').lower():
-                mode = 'HEATHAZE'
-            elif preset == 2:
-                mode = 'ADDITIVE'
-            else:
-                mode = 'TRANSPARENCY'
-        elif spec_path:
+        mode = TECHNIQUE.get(tech)
+    if mode is None:
+        if spec_path:
             mode = 'SPECULAR'
         elif world:
             mode = 'GLOW' if has_alpha(img) else 'IGNORE'
@@ -1065,11 +1068,11 @@ def import_msh(context, filepath, opts):
                 pass
         me.update()
 
-        sg, tex, specs, fl, pr = mats[sm.obj_index] if sm.obj_index < len(mats) \
+        sg, tex, specs, tc, pr = mats[sm.obj_index] if sm.obj_index < len(mats) \
             else ('material', '', [], 0, 1)
         tpath = tex_index.get(tex_key(tex)) if tex else None
         me.materials.append(make_material("%s_%s" % (oname, tex or sg), tpath,
-                                          resolve_spec(specs, tex_index), fl,
+                                          resolve_spec(specs, tex_index), tc,
                                           shader=sg, preset=pr,
                                           glow_power=opts.get('glow_power', 2.0),
                                           haze_strength=opts.get('haze_strength', 0.06)))
@@ -1813,11 +1816,11 @@ def msh_static_meshdata(filepath, opts, tex_index, cache):
                     me.use_auto_smooth = True
             except Exception:
                 pass
-        sg, tex, specs, fl, pr = mats[sm.obj_index] if sm.obj_index < len(mats) \
+        sg, tex, specs, tc, pr = mats[sm.obj_index] if sm.obj_index < len(mats) \
             else ('material', '', [], 0, 1)
         tpath = tex_index.get(tex_key(tex)) if tex else None
         me.materials.append(make_material("%s_%s" % (base_name, tex or sg), tpath,
-                                          resolve_spec(specs, tex_index), fl,
+                                          resolve_spec(specs, tex_index), tc,
                                           shader=sg, preset=pr,
                                           glow_power=opts.get('glow_power', 2.0),
                                           haze_strength=opts.get('haze_strength', 0.06)))
@@ -1974,8 +1977,10 @@ def import_world_geo(path, opts, tex_index):
             tname = tex[ti] if 0 <= ti < len(tex) else ''
             tpath = tex_index.get(tex_key(tname)) if tname else None
             me.materials.append(make_material("%s_%s" % (stem, tex_key(tname) or 'mat'),
-                                              tpath, None, o.get('blend', 0),
-                                              world=True, glow_power=opts['glow_power']))
+                                              tpath, None, 0,
+                                              world=True, glow_power=opts['glow_power'],
+                                              force_alpha=('TRANSPARENCY'
+                                                           if o.get('blend', 0) & 0x80 else None)))
             out.append(me)
     return out
 
