@@ -570,3 +570,6 @@ a cheap way to re-verify:
 
 A plausible-looking rule that has not been measured is how this project went wrong
 several times. Measure it.
+
+
+Special thanks to Vriff and Ryan Hank
