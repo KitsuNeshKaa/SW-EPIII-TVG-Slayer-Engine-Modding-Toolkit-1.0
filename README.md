@@ -1,7 +1,7 @@
 # Star Wars Episode III (Slayer Engine) — Modding Toolkit 1.0
 
 Reverse-engineered tools for *Star Wars Episode III: Revenge of the Sith* (2005,
-The Collective / Slayer Engine). Xbox and assets.
+The Collective / Slayer Engine). Xbox assets.
 
 The engine's internal codename was **Vader** — level files still carry authoring
 paths like `C:\Projects\Vader\Assets\engine\Levels\M01_SEP_Hangar_01.SLS`.
