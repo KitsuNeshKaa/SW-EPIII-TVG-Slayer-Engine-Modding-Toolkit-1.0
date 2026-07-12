@@ -1,7 +1,7 @@
 # Star Wars Episode III (Slayer Engine) — Modding Toolkit 1.0
 
 Reverse-engineered tools for *Star Wars Episode III: Revenge of the Sith* (2005,
-The Collective / Slayer Engine). Xbox and PS2 assets.
+The Collective / Slayer Engine). Xbox and assets.
 
 The engine's internal codename was **Vader** — level files still carry authoring
 paths like `C:\Projects\Vader\Assets\engine\Levels\M01_SEP_Hangar_01.SLS`.
@@ -165,7 +165,7 @@ excess bits of the longer side go on top.
 
 ### ST2 (PS2)
 
-4bpp CLUT at 0xB4 (PS2 alpha: 0x80 = opaque; 16 colours occupy slots 0–7 and
+4bpp CLUT at 0xB4 (alpha: 0x80 = opaque; 16 colours occupy slots 0–7 and
 16–23), pixels at 0x4B4, Dageron swizzle.
 
 Both are converted to 32-bit TGA with alpha preserved.
