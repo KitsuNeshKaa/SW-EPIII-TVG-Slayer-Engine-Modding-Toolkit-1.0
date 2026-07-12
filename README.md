@@ -272,54 +272,61 @@ Shield_Door_Blend_S01   Shield_Door_Added_S02   SH_Shield01_White_S03   HeatHaze
 ```
 
 **Material array**: `u32 count`, then `count` records of `0x38` bytes, then 0x20
-bytes. Byte `+15` of a record is the **blend preset**:
+bytes. Two fields matter.
 
-| preset | blend equation | meaning |
+**Byte `+0` is the technique id — this is the authority.**
+
+| `+0` | technique |
+|---|---|
+| `0x00`, `0x03`, `0x0B` | opaque; the alpha is a reflection / gloss mask |
+| `0x0D` | glow — emissive panels, engine exhaust, light strips |
+| `0x0E` | alpha blend |
+| `0x0F` | additive |
+| `0x14` | heat haze |
+
+**Byte `+15` is the blend equation** used by the blending techniques:
+
+| preset | equation |
+|---|---|
+| 0 | `SRC_ALPHA / INV_SRC_ALPHA` |
+| 1 | `ONE / ZERO` |
+| 2 | `SRC_ALPHA / ONE` |
+
+Almost every material carries preset 0, walls included, so **the preset alone
+means nothing** — read the technique id.
+
+### How a surface is drawn
+
+```
+technique 0x0E -> TRANSPARENCY
+technique 0x0F -> ADDITIVE
+technique 0x0D -> GLOW        (colour also drives emission)
+technique 0x14 -> HEATHAZE
+otherwise:
+    object has a shared specular map -> SPECULAR   (alpha drives gloss)
+    world geometry, alpha present     -> GLOW      (alpha is an emission mask)
+    alpha is a hard cutout            -> TRANSPARENCY
+    alpha is a gradient               -> SPECULAR
+    no alpha                          -> opaque
+```
+
+Verified across the M01 asset set:
+
+| mesh / texture | technique | result |
 |---|---|---|
-| 0 | `SRC_ALPHA / INV_SRC_ALPHA` | alpha blend |
-| 1 | `ONE / ZERO` | opaque |
-| 2 | `SRC_ALPHA / ONE` | additive |
+| `m01_wallstrutlarge`, `landgrid_door`, hull panels | `0x00` | opaque, alpha = reflection |
+| `Cruiser_PanelTrim` | `0x00` | opaque |
+| `Cruiser_ExhaustBlast`, `BattleshipLights`, `LightPanels` | `0x0D` | glow |
+| `Shield_Door_static1` layer 1, `mBlack` shadow, skybox planes | `0x0E` | transparent |
+| `Shield_Door_static1` layer 2, `SH_Shield01_White` | `0x0F` | additive |
+| `E_ARCH_Glass_gen02` | `0x14` | heat haze |
+| `destroyerdroid` see-through panels | `0x00` | cutout alpha |
+| `cloneassassin` | `0x03` | gloss alpha (78% midtones) |
 
-Confirmed: the shield door's four layers come out `0 / 2 / 2 / 1`, matching their
-names exactly.
-
-### How a surface is actually drawn — read this before touching materials
-
-**The preset alone means nothing.** Almost every material in the game carries
-preset 0, walls included. Two different fields are involved:
-
-- **object header `+0`, bit `0x80`** — is blending switched ON at all
-- **material `+15`** — *which* equation to use when it is
-
-The decision the addon makes:
-
-```
-if flag & 0x80:
-    heathaze shader -> HEATHAZE
-    preset 2        -> ADDITIVE
-    otherwise       -> TRANSPARENCY
-elif object has a shared specular map:
-    SPECULAR      (alpha drives gloss/roughness)
-elif world geometry:
-    alpha present  -> GLOW   (alpha is an emission mask)
-    no alpha       -> opaque
-else:
-    alpha is a hard cutout -> TRANSPARENCY
-    alpha is a gradient    -> SPECULAR
-    no alpha               -> opaque
-```
-
-Verified against the game:
-
-| mesh | flag | preset | result |
-|---|---|---|---|
-| `m01_wallstrutlarge`, `landgrid_door`, `jedicruiserlo` | `0x00` | 0 | opaque, alpha = reflection |
-| `landgrid_hall_shield` layer 1 | `0x80` | 0 | transparent |
-| `landgrid_hall_shield` layers 2, 3 | `0x80` | 2 | additive |
-| `landgrid_hall_shield` HeatHaze layer | `0x80` | 1 | heat haze |
-| `droidtrooptransport_shada` (`mBlack`) | `0x80` | 0 | transparent (drop shadow) |
-| `destroyerdroid` see-through panels | `0x00` | — | cutout alpha |
-| `cloneassassin` | `0x00` | — | gloss alpha (78% midtones) |
+> **Do not use the object header's `0x80` bit for this.** It looks like a blend
+> switch and it separates the shield door from the walls, but `Cruiser_PanelTrim`
+> carries it while being perfectly opaque — trusting it turns whole cruisers
+> see-through. The technique id is the field that is right every time.
 
 `ltrim_01` is the trap: its alpha is 96% zero, yet its flag says opaque. The alpha
 is a **glow mask** marking the little lamps along a balcony edge — draw it as
@@ -570,6 +577,5 @@ a cheap way to re-verify:
 
 A plausible-looking rule that has not been measured is how this project went wrong
 several times. Measure it.
-
 
 Special thanks to Vriff and Ryan Hank
