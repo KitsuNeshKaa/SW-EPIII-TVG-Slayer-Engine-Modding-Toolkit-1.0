@@ -10,7 +10,7 @@ Two tools:
 
 | file | what it does |
 |---|---|
-| `swe3_unpack.py` | unpacks `res_*.pak` into a browsable file tree |
+| `swe3_unpack.py` | unpacks `res_*.pak` into a browsable file tree Requires NUMPY lib |
 | `io_import_swe3_msh.py` | Blender 3.0+ addon: meshes, skeletons, animations, whole levels |
 
 Everything below was derived from the files themselves and validated against
