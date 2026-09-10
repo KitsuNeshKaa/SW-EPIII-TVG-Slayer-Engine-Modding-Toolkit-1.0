@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Star Wars Episode III (Slayer Engine) importer",
     "author": "reverse-engineered",
-    "version": (1, 0, 0),
+    "version": (1, 0, 5),
     "blender": (3, 0, 0),
     "location": "File > Import > Star Wars Ep3 Mesh (.msh) / Level (.slp)",
     "description": "Imports SW Episode III meshes, skeletons, animations and whole levels (.slp)",
@@ -227,6 +227,97 @@ def tex_key(s):
     if '.' in s:
         s = s.rsplit('.', 1)[0]
     return s.lower()
+
+
+def sibling_on_off(tex_path):
+    """If tex_path's filename ends with _on/_off (case-insensitive), and a
+    sibling file with the opposite suffix exists in the same folder, return
+    (state, other_path) -- state is True if tex_path is the "_on" variant.
+
+    Several interactive props (console displays, unlock switches -- see
+    m_console_powerswitch.msh / m_console_unlockswitch.msh) ship as a pair
+    of fully-baked textures for their two states (S_UVScroll01_ON /
+    S_UVScroll01_OFF, plus matching icon pairs) rather than a continuously
+    time-driven UV scroll. Detecting the pair by filename on disk works
+    regardless of which .msh format (or whether a "SharedMaps" reference)
+    the object actually used to point at it.
+    """
+    d, fn = os.path.split(tex_path)
+    stem, ext = os.path.splitext(fn)
+    low = stem.lower()
+    for suf, other_suf, state in (('_on', '_off', True), ('_off', '_on', False)):
+        if low.endswith(suf):
+            other_stem = stem[:-len(suf)] + other_suf
+            if not os.path.isdir(d):
+                return None
+            for cand in os.listdir(d):
+                cs, ce = os.path.splitext(cand)
+                if cs.lower() == other_stem.lower() and ce.lower() == ext.lower():
+                    return (state, os.path.join(d, cand))
+    return None
+
+
+def add_uv_scroll(nt, mat, tex_nodes):
+    """Wire a Mapping node in front of tex_nodes (ShaderNodeTexImage) whose
+    UV offset is driven by mat["scroll_speed_u"]/["scroll_speed_v"] (repeats
+    per second, default 0.0 -- i.e. off).
+
+    The continuous scroll on decorative world objects (force fields, energy
+    shields -- see e.g. m14_force_fields01.msh's Shield_Door_Blend/Added
+    materials) turned out to accumulate a per-frame UV delta in a sibling
+    Maya plug-in for this game, wrapped with a fixed-point trick that exists
+    only because MEL expressions have no native modulo. Blender's Mapping
+    node output already wraps via the image texture's REPEAT extension, so
+    the same idea reduces to: offset = speed * (time in seconds), no manual
+    wrap needed.
+
+    We could not recover the *authored* per-material speed values from the
+    files we inspected (object-header floats at the candidate offset were
+    all zero across every sampled object, and the one material record that
+    should have held them had its relevant bytes overwritten by leftover
+    exporter buffer garbage in that particular export). Defaulting to 0.0
+    keeps this a no-op until you dial in a speed by hand once you've
+    confirmed visually which materials actually scroll.
+    """
+    if 'scroll_speed_u' not in mat:
+        mat['scroll_speed_u'] = 0.0
+    if 'scroll_speed_v' not in mat:
+        mat['scroll_speed_v'] = 0.0
+
+    coord = nt.nodes.new('ShaderNodeTexCoord')
+    coord.location = (-700, 100)
+    mapping = nt.nodes.new('ShaderNodeMapping')
+    mapping.location = (-550, 100)
+    nt.links.new(coord.outputs['UV'], mapping.inputs['Vector'])
+    for tn in tex_nodes:
+        nt.links.new(mapping.outputs['Vector'], tn.inputs['Vector'])
+
+    for axis, prop in ((0, 'scroll_speed_u'), (1, 'scroll_speed_v')):
+        fcurve = mapping.inputs['Location'].driver_add('default_value', axis)
+        drv = fcurve.driver
+        drv.type = 'SCRIPTED'
+        drv.expression = 'speed * frame / fps'
+        v_speed = drv.variables.new()
+        v_speed.name = 'speed'
+        v_speed.type = 'SINGLE_PROP'
+        t_speed = v_speed.targets[0]
+        t_speed.id_type = 'MATERIAL'
+        t_speed.id = mat
+        t_speed.data_path = '["%s"]' % prop
+        v_frame = drv.variables.new()
+        v_frame.name = 'frame'
+        v_frame.type = 'SINGLE_PROP'
+        t_frame = v_frame.targets[0]
+        t_frame.id_type = 'SCENE'
+        t_frame.id = bpy.context.scene
+        t_frame.data_path = 'frame_current'
+        v_fps = drv.variables.new()
+        v_fps.name = 'fps'
+        v_fps.type = 'SINGLE_PROP'
+        t_fps = v_fps.targets[0]
+        t_fps.id_type = 'SCENE'
+        t_fps.id = bpy.context.scene
+        t_fps.data_path = 'render.fps'
 
 
 class Submesh:
@@ -656,6 +747,59 @@ def set_blended(mat, shadows=False):
         pass
 
 
+def is_skybox_name(name):
+    """True for names the game itself treats as the skybox/skydome.
+
+    Found in the sibling Maya plug-in for this game: a name-matching pass
+    over the scene's object names checks for an exact match on "skybox" or
+    "skydome", or a "_skybox"/"_skydome" suffix, and that's the only thing
+    that decides whether the scene has a sky at all -- there is no
+    dedicated per-object flag for it anywhere in the mesh data. Maya's own
+    check is a case-sensitive byte memcmp; we match case-insensitively here
+    since asset naming casing isn't consistent across this game's files and
+    there's no reason a Blender-side check needs to be stricter.
+    """
+    n = name.lower()
+    return n in ('skybox', 'skydome') or n.endswith('_skybox') or n.endswith('_skydome')
+
+
+def make_unlit(mat):
+    """Rebuild mat as a plain unlit emission shader from its first image
+    texture node, and turn off shadow interaction.
+
+    The Maya plug-in installs a whole custom two-pass viewport render
+    override to guarantee the sky draws behind everything else
+    (RotsSkyFirstOverride / SkySceneRender, "sky first" then "ordinary
+    level after sky depth clear") -- Blender doesn't need any of that
+    machinery, since the World background is already always drawn behind
+    regular geometry. The only things actually worth carrying over are:
+    the skybox shouldn't react to scene lighting (it's a painted backdrop,
+    not a lit surface) and shouldn't cast or receive shadows.
+    """
+    nt = mat.node_tree
+    tex_node = None
+    out_node = None
+    for n in nt.nodes:
+        if tex_node is None and n.bl_idname == 'ShaderNodeTexImage':
+            tex_node = n
+        if n.bl_idname == 'ShaderNodeOutputMaterial':
+            out_node = n
+    if tex_node is None or out_node is None:
+        return
+    for n in list(nt.nodes):
+        if n not in (tex_node, out_node):
+            nt.nodes.remove(n)
+    em = nt.nodes.new('ShaderNodeEmission')
+    em.location = (200, 0)
+    em.inputs['Strength'].default_value = 1.0
+    nt.links.new(tex_node.outputs['Color'], em.inputs['Color'])
+    nt.links.new(em.outputs['Emission'], out_node.inputs['Surface'])
+    try:
+        mat.shadow_method = 'NONE'
+    except (AttributeError, TypeError):
+        pass
+
+
 def shader_mode(name):
     n = (name or '').lower()
     if 'heathaze' in n or 'heat_haze' in n:
@@ -677,6 +821,43 @@ def has_alpha(img):
     a = px[3::4]
     step = max(1, len(a) // 4096)
     return min(a[::step]) < 0.98
+
+
+def alpha_range(img):
+    """(min, max) of the sampled alpha channel. (1.0, 1.0) if the image has
+    no usable alpha data at all -- callers treat that the same as a texture
+    whose alpha is uniformly opaque.
+
+    This mirrors a check found in a sibling Maya importer for the same game
+    (reverse-engineered from its compiled plug-in): before trusting a
+    material's technique byte, it samples the *actual decoded* alpha of the
+    material's texture(s) and, if min==max==255 (no real alpha variance),
+    downgrades the material to opaque regardless of what the technique byte
+    says. A DXT1 texture's alpha is always a synthetic solid 255 (see the
+    STX/DXT1 note below), and other formats can end up alpha=255 too -- in
+    both cases 'blend/cutout enabled' from the technique byte is misleading
+    and should not be trusted on its own.
+    """
+    try:
+        px = list(img.pixels)
+    except Exception:
+        return (1.0, 1.0)
+    if not px:
+        return (1.0, 1.0)
+    a = px[3::4]
+    step = max(1, len(a) // 4096)
+    sample = a[::step]
+    if not sample:
+        return (1.0, 1.0)
+    return (min(sample), max(sample))
+
+
+def alpha_is_real(img, threshold=0.98):
+    """True if the image's alpha channel carries real variance (i.e. is not
+    just a uniformly-opaque texture masquerading as having alpha, e.g. a
+    DXT1 texture's synthetic solid-255 alpha plane)."""
+    lo, _hi = alpha_range(img)
+    return lo < threshold
 
 
 def classify_alpha(img):
@@ -705,8 +886,23 @@ TECHNIQUE = {
     0x0D: 'GLOW',
     0x0E: 'TRANSPARENCY',
     0x0F: 'ADDITIVE',
+    # Found only on m07_smsinkhole.msh's HangingVeg01 object so far (obj
+    # header flag 0x80 set, soft-edged foliage-style alpha). Not in the
+    # README's original technique table -- treat this as a working
+    # hypothesis, not a confirmed id. If it shows up on non-foliage objects
+    # elsewhere, re-check per README section 10.
+    0x01: 'TRANSPARENCY',
     0x14: 'HEATHAZE',
 }
+
+# Opaque-family technique ids (README section 5): the object is opaque, and
+# if its own texture carries real alpha variance, that alpha IS a
+# reflection/gloss mask -- unconditionally, not just when a separate
+# SharedMaps\Specular* texture is present. m07_rooftopcontour.msh (tech
+# 0x0B) has no shared map at all and was falling through to classify_alpha's
+# statistical guess, which misreads a sparse-highlight gloss mask as a hard
+# cutout because both produce a similarly bimodal alpha histogram.
+OPAQUE_GLOSS_TECHNIQUES = (0x00, 0x03, 0x0B)
 
 
 def make_material(name, tex_path, spec_path=None, tech=0, world=False,
@@ -743,12 +939,72 @@ def make_material(name, tex_path, spec_path=None, tech=0, world=False,
     tex.location = (-350, 100)
     nt.links.new(tex.outputs['Color'], bsdf.inputs['Base Color'])
 
+    pair = sibling_on_off(tex_path)
+    if pair:
+        cur_state, other_path = pair
+        oimg = bpy.data.images.load(other_path, check_existing=True)
+        otex = nt.nodes.new('ShaderNodeTexImage')
+        otex.image = oimg
+        otex.interpolation = 'Linear'
+        otex.extension = 'REPEAT'
+        otex.location = (-350, 260)
+        mix = nt.nodes.new('ShaderNodeMixRGB')
+        mix.location = (-60, 160)
+        mix.blend_type = 'MIX'
+        on_tex, off_tex = (tex, otex) if cur_state else (otex, tex)
+        nt.links.new(off_tex.outputs['Color'], mix.inputs['Color1'])
+        nt.links.new(on_tex.outputs['Color'], mix.inputs['Color2'])
+        # Fac 0 -> Color1 (off), Fac 1 -> Color2 (on). Default matches
+        # whichever state this object was actually referencing on import,
+        # so the default render doesn't change -- the driver just makes it
+        # flippable afterwards.
+        mat['power_state'] = 1.0 if cur_state else 0.0
+        nt.links.new(mix.outputs['Color'], bsdf.inputs['Base Color'])
+        fcurve = mix.inputs['Fac'].driver_add('default_value')
+        drv = fcurve.driver
+        drv.type = 'AVERAGE'
+        var = drv.variables.new()
+        var.name = 'p'
+        var.type = 'SINGLE_PROP'
+        tgt = var.targets[0]
+        tgt.id_type = 'MATERIAL'
+        tgt.id = mat
+        tgt.data_path = '["power_state"]'
+
     mode = force_alpha
+    if mode is None and tech in OPAQUE_GLOSS_TECHNIQUES and alpha_is_real(img):
+        # Own-texture alpha is the gloss/reflection mask for this technique
+        # family, regardless of whether a separate shared specular map is
+        # present. Deciding this from the technique id first means we never
+        # fall through to classify_alpha()'s shape-based guess, which
+        # cannot tell a sparse-highlight gloss mask from a hard alpha
+        # cutout -- both are bimodal.
+        mode = 'SPECULAR'
     if mode is None:
-        mode = TECHNIQUE.get(tech)
+        tech_mode = TECHNIQUE.get(tech)
+        # GLOW and ADDITIVE/HEATHAZE don't read the base texture's alpha as
+        # a transparency signal (GLOW uses it as an emission mask and stays
+        # opaque-blended; ADDITIVE/HEATHAZE mix at a fixed strength), so a
+        # uniformly-opaque alpha channel doesn't misrepresent them. Only
+        # TRANSPARENCY actually keys the material's visibility off alpha,
+        # so it's the one that needs the empirical check: if the decoded
+        # texture has no real alpha variance, the technique byte's "blend
+        # on" is the ltrim_01-style trap (see README, "technique id is the
+        # field that is right every time" -- true for the *kind* of
+        # surface, but a synthetic solid-255 alpha still means there is no
+        # per-pixel transparency to draw).
+        if tech_mode == 'TRANSPARENCY' and not alpha_is_real(img):
+            tech_mode = None
+        mode = tech_mode
     if mode is None:
-        if spec_path:
-            mode = 'SPECULAR'
+        if spec_path and os.path.exists(spec_path):
+            simg = bpy.data.images.load(spec_path, check_existing=True)
+            # A shared specular/gloss map with a flat alpha channel carries
+            # no real gloss variation either -- forcing SPECULAR from it
+            # just paints the whole surface uniformly shiny or uniformly
+            # dull, which reads as "alpha applied wrong" rather than as a
+            # deliberate look.
+            mode = 'SPECULAR' if alpha_is_real(simg) else 'IGNORE'
         elif world:
             mode = 'GLOW' if has_alpha(img) else 'IGNORE'
         else:
@@ -798,11 +1054,13 @@ def make_material(name, tex_path, spec_path=None, tech=0, world=False,
         nt.links.new(add.outputs['Shader'], out.inputs['Surface'])
         nt.nodes.remove(bsdf)
         set_blended(mat)
+        add_uv_scroll(nt, mat, [tex])
         return mat
 
     if mode == 'TRANSPARENCY':
         nt.links.new(tex.outputs['Alpha'], bsdf.inputs['Alpha'])
         set_blended(mat, shadows=True)
+        add_uv_scroll(nt, mat, [tex])
     elif mode == 'SPECULAR':
         rough = nt.nodes.new('ShaderNodeMapRange')
         rough.location = (-60, -380)
@@ -2117,6 +2375,14 @@ def import_slp(context, filepath, opts):
             ob = bpy.data.objects.new(stem, me)
             coll.objects.link(ob)
             ob.matrix_world = M
+            if is_skybox_name(stem):
+                for mat in me.materials:
+                    if mat is not None:
+                        make_unlit(mat)
+                try:
+                    ob.visible_shadow = False
+                except AttributeError:
+                    pass
             if root_obj is not None:
                 ob.parent = root_obj
                 ob.matrix_parent_inverse = Matrix.Identity(4)
