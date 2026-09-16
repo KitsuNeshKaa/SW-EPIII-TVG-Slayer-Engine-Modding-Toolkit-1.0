@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Star Wars Episode III (Slayer Engine) importer",
     "author": "reverse-engineered",
-    "version": (1, 0, 5),
+    "version": (1, 1, 0),
     "blender": (3, 0, 0),
     "location": "File > Import > Star Wars Ep3 Mesh (.msh) / Level (.slp)",
     "description": "Imports SW Episode III meshes, skeletons, animations and whole levels (.slp)",
@@ -21,6 +21,8 @@ from bpy_extras.io_utils import ImportHelper
 from mathutils import Matrix, Quaternion, Vector
 
 IMAGE_EXTS = ('.tga', '.png', '.dds')
+VERTEX_COLOR_LAYER = 'SWE3_Color'
+LIGHTMAP_UV_LAYER = 'LightmapUV'
 ROT_STRIDE = (0, 0, 2, 3, 4, 0, 6, 7, 8, 0, 0x0A, 0x0B, 0, 9, 5, 0x12, 0, 0)
 TRANS_STRIDE = (0, 0, 2, 3, 0, 5, 0, 0, 8, 9, 0, 0, 0, 0, 0, 0x0E, 0, 0)
 
@@ -905,9 +907,96 @@ TECHNIQUE = {
 OPAQUE_GLOSS_TECHNIQUES = (0x00, 0x03, 0x0B)
 
 
+def resolve_lightmap(refs, tex_index):
+    for ref in refs or []:
+        low = (ref or '').replace('\\', '/').lower()
+        if 'lightmap' not in low and 'light_map' not in low:
+            continue
+        p = tex_index.get(tex_key(ref))
+        if p:
+            return p
+    return None
+
+
+def _set_uv_layer(me, name, values):
+    if not me.polygons or not values:
+        return False
+    try:
+        uvl = me.uv_layers.get(name) or me.uv_layers.new(name=name)
+        flat = [0.0] * (len(me.loops) * 2)
+        for li, loop in enumerate(me.loops):
+            u, v = values[loop.vertex_index]
+            flat[li * 2] = u
+            flat[li * 2 + 1] = v
+        uvl.data.foreach_set("uv", flat)
+        return True
+    except Exception as e:
+        _log("  UV layer '%s' failed: %s" % (name, e))
+        return False
+
+
+def _set_vertex_colors(me, values):
+    if not values or not hasattr(me, 'color_attributes'):
+        return False
+    try:
+        attr = me.color_attributes.get(VERTEX_COLOR_LAYER)
+        if attr is None:
+            attr = me.color_attributes.new(
+                name=VERTEX_COLOR_LAYER, type='BYTE_COLOR', domain='CORNER')
+        for li, loop in enumerate(me.loops):
+            attr.data[li].color = values[loop.vertex_index]
+        return True
+    except Exception as e:
+        _log("  vertex color layer failed: %s" % e)
+        return False
+
+
+def _make_vertex_color_mix(nt, source_socket):
+    try:
+        vc = nt.nodes.new('ShaderNodeVertexColor')
+        vc.layer = VERTEX_COLOR_LAYER
+        vc.location = (-500, -180)
+        mix = nt.nodes.new('ShaderNodeMixRGB')
+        mix.blend_type = 'MULTIPLY'
+        mix.inputs['Fac'].default_value = 1.0
+        mix.location = (-80, 60)
+        nt.links.new(source_socket, mix.inputs['Color1'])
+        nt.links.new(vc.outputs['Color'], mix.inputs['Color2'])
+        return mix.outputs['Color']
+    except Exception:
+        return source_socket
+
+
+def _make_lightmap_mix(nt, source_socket, lightmap_path):
+    if not lightmap_path or not os.path.exists(lightmap_path):
+        return source_socket
+    try:
+        limg = bpy.data.images.load(lightmap_path, check_existing=True)
+        limg.colorspace_settings.name = 'Non-Color'
+        luv = nt.nodes.new('ShaderNodeUVMap')
+        luv.uv_map = LIGHTMAP_UV_LAYER
+        luv.location = (-700, -360)
+        ltex = nt.nodes.new('ShaderNodeTexImage')
+        ltex.image = limg
+        ltex.interpolation = 'Linear'
+        ltex.extension = 'REPEAT'
+        ltex.location = (-500, -360)
+        nt.links.new(luv.outputs['UV'], ltex.inputs['Vector'])
+        mix = nt.nodes.new('ShaderNodeMixRGB')
+        mix.blend_type = 'MULTIPLY'
+        mix.inputs['Fac'].default_value = 1.0
+        mix.location = (0, 40)
+        nt.links.new(source_socket, mix.inputs['Color1'])
+        nt.links.new(ltex.outputs['Color'], mix.inputs['Color2'])
+        return mix.outputs['Color']
+    except Exception as e:
+        _log("  lightmap node failed: %s" % e)
+        return source_socket
+
+
 def make_material(name, tex_path, spec_path=None, tech=0, world=False,
                   glow_power=2.0, haze_strength=0.06, shader='', preset=None,
-                  force_alpha=None):
+                  force_alpha=None, use_vertex_colors=False, lightmap_path=None):
     mat = bpy.data.materials.new(name=name)
     mat.use_nodes = True
     nt = mat.node_tree
@@ -937,7 +1026,7 @@ def make_material(name, tex_path, spec_path=None, tech=0, world=False,
     tex.interpolation = 'Linear'
     tex.extension = 'REPEAT'
     tex.location = (-350, 100)
-    nt.links.new(tex.outputs['Color'], bsdf.inputs['Base Color'])
+    base_color = tex.outputs['Color']
 
     pair = sibling_on_off(tex_path)
     if pair:
@@ -959,7 +1048,7 @@ def make_material(name, tex_path, spec_path=None, tech=0, world=False,
         # so the default render doesn't change -- the driver just makes it
         # flippable afterwards.
         mat['power_state'] = 1.0 if cur_state else 0.0
-        nt.links.new(mix.outputs['Color'], bsdf.inputs['Base Color'])
+        base_color = mix.outputs['Color']
         fcurve = mix.inputs['Fac'].driver_add('default_value')
         drv = fcurve.driver
         drv.type = 'AVERAGE'
@@ -970,6 +1059,14 @@ def make_material(name, tex_path, spec_path=None, tech=0, world=False,
         tgt.id_type = 'MATERIAL'
         tgt.id = mat
         tgt.data_path = '["power_state"]'
+
+    if use_vertex_colors:
+        base_color = _make_vertex_color_mix(nt, base_color)
+        mat['uses_vertex_colors'] = True
+    if lightmap_path:
+        base_color = _make_lightmap_mix(nt, base_color, lightmap_path)
+        mat['lightmap_texture'] = os.path.basename(lightmap_path)
+    nt.links.new(base_color, bsdf.inputs['Base Color'])
 
     mode = force_alpha
     if mode is None and tech in OPAQUE_GLOSS_TECHNIQUES and alpha_is_real(img):
@@ -1027,10 +1124,10 @@ def make_material(name, tex_path, spec_path=None, tech=0, world=False,
         return mat
 
     if mode == 'GLOW':
-        nt.links.new(tex.outputs['Color'], bsdf.inputs['Base Color'])
+        nt.links.new(base_color, bsdf.inputs['Base Color'])
         emc = 'Emission Color' if 'Emission Color' in bsdf.inputs else 'Emission'
         if emc in bsdf.inputs:
-            nt.links.new(tex.outputs['Color'], bsdf.inputs[emc])
+            nt.links.new(base_color, bsdf.inputs[emc])
         if 'Emission Strength' in bsdf.inputs:
             mul = nt.nodes.new('ShaderNodeMath')
             mul.operation = 'MULTIPLY'
@@ -1048,7 +1145,7 @@ def make_material(name, tex_path, spec_path=None, tech=0, world=False,
         add.location = (360, -100)
         tr = nt.nodes.new('ShaderNodeBsdfTransparent')
         tr.location = (200, -400)
-        nt.links.new(tex.outputs['Color'], em.inputs['Color'])
+        nt.links.new(base_color, em.inputs['Color'])
         nt.links.new(tr.outputs['BSDF'], add.inputs[0])
         nt.links.new(em.outputs['Emission'], add.inputs[1])
         nt.links.new(add.outputs['Shader'], out.inputs['Surface'])
@@ -1235,7 +1332,9 @@ def import_msh(context, filepath, opts):
         if vcnt == 0:
             continue
         n_off = a[1] if a[1] != 0xFF else None
+        color_off = a[2] if a[2] != 0xFF else None
         uv_off = a[3] if a[3] != 0xFF else None
+        lm_uv_off = a[4] if a[4] != 0xFF else None
         w_off = a[6] if a[6] != 0xFF else None
         b_off = a[7] if a[7] != 0xFF else None
 
@@ -1245,7 +1344,7 @@ def import_msh(context, filepath, opts):
             continue
         remap = {v: i for i, v in enumerate(used)}
 
-        verts, norms, uvs, skin = [], [], [], []
+        verts, norms, uvs, lm_uvs, vcols, skin = [], [], [], [], [], []
         sx = -1.0 if mirror else 1.0
         for v in used:
             o = v * stride
@@ -1258,11 +1357,21 @@ def import_msh(context, filepath, opts):
                 norms.append(Vector((nx * sx, ny, nz)))
             else:
                 norms.append(Vector((0.0, 0.0, 1.0)))
+            if color_off is not None and color_off + 4 <= stride:
+                r8, g8, b8, a8 = sm.verts[o + color_off:o + color_off + 4]
+                vcols.append((r8 / 255.0, g8 / 255.0, b8 / 255.0, a8 / 255.0))
+            else:
+                vcols.append((1.0, 1.0, 1.0, 1.0))
             if uv_off is not None:
                 u, vv = struct.unpack_from('<2f', sm.verts, o + uv_off)
                 uvs.append((u, 1.0 - vv))
             else:
                 uvs.append((0.0, 0.0))
+            if lm_uv_off is not None and lm_uv_off + 8 <= stride:
+                lu, lv = struct.unpack_from('<2f', sm.verts, o + lm_uv_off)
+                lm_uvs.append((lu, 1.0 - lv))
+            else:
+                lm_uvs.append((0.0, 0.0))
             if sm.rigid or w_off is None or b_off is None or not sm.bone_refs:
                 skin.append([])
             else:
@@ -1308,13 +1417,13 @@ def import_msh(context, filepath, opts):
         me.update()
 
         if uv_off is not None and me.polygons:
-            uvl = me.uv_layers.new(name="UVMap")
-            flat = [0.0] * (len(me.loops) * 2)
-            for li, loop in enumerate(me.loops):
-                u, vv = uvs[loop.vertex_index]
-                flat[li * 2] = u
-                flat[li * 2 + 1] = vv
-            uvl.data.foreach_set("uv", flat)
+            _set_uv_layer(me, "UVMap", uvs)
+        has_vcols = bool(color_off is not None and opts.get('import_vertex_colors', True))
+        if has_vcols:
+            has_vcols = _set_vertex_colors(me, vcols)
+        has_lm_uv = bool(lm_uv_off is not None and opts.get('import_lightmap_uv', True))
+        if has_lm_uv:
+            has_lm_uv = _set_uv_layer(me, LIGHTMAP_UV_LAYER, lm_uvs)
 
         if n_off is not None:
             try:
@@ -1329,11 +1438,19 @@ def import_msh(context, filepath, opts):
         sg, tex, specs, tc, pr = mats[sm.obj_index] if sm.obj_index < len(mats) \
             else ('material', '', [], 0, 1)
         tpath = tex_index.get(tex_key(tex)) if tex else None
-        me.materials.append(make_material("%s_%s" % (oname, tex or sg), tpath,
-                                          resolve_spec(specs, tex_index), tc,
-                                          shader=sg, preset=pr,
-                                          glow_power=opts.get('glow_power', 2.0),
-                                          haze_strength=opts.get('haze_strength', 0.06)))
+        lmpath = resolve_lightmap(specs, tex_index) if has_lm_uv else None
+        mat = make_material("%s_%s" % (oname, tex or sg), tpath,
+                            resolve_spec(specs, tex_index), tc,
+                            shader=sg, preset=pr,
+                            glow_power=opts.get('glow_power', 2.0),
+                            haze_strength=opts.get('haze_strength', 0.06),
+                            use_vertex_colors=(has_vcols and opts.get('use_vertex_colors', False)),
+                            lightmap_path=lmpath)
+        me['swe3_vertex_colors'] = bool(has_vcols)
+        me['swe3_lightmap_uv'] = bool(has_lm_uv)
+        if lmpath:
+            me['swe3_lightmap_texture'] = os.path.basename(lmpath)
+        me.materials.append(mat)
 
         if arm_obj and any(skin):
             vgs = {}
@@ -2009,14 +2126,16 @@ def msh_static_meshdata(filepath, opts, tex_index, cache):
         if vcnt == 0:
             continue
         n_off = a[1] if a[1] != 0xFF else None
+        color_off = a[2] if a[2] != 0xFF else None
         uv_off = a[3] if a[3] != 0xFF else None
+        lm_uv_off = a[4] if a[4] != 0xFF else None
         idx = struct.unpack_from('<%dH' % (len(sm.indices) // 2), sm.indices, 0)
         used = sorted(set(idx))
         if not used or max(used) >= vcnt:
             continue
         remap = {v: i for i, v in enumerate(used)}
 
-        verts, norms, uvs = [], [], []
+        verts, norms, uvs, lm_uvs, vcols = [], [], [], [], []
         for v in used:
             o = v * stride
             x, y, z = struct.unpack_from('<3f', sm.verts, o)
@@ -2027,11 +2146,21 @@ def msh_static_meshdata(filepath, opts, tex_index, cache):
                                      (sm.verts[o + n_off + 2] - 128) / 127.0)))
             else:
                 norms.append(Vector((0.0, 0.0, 1.0)))
+            if color_off is not None and color_off + 4 <= stride:
+                r8, g8, b8, a8 = sm.verts[o + color_off:o + color_off + 4]
+                vcols.append((r8 / 255.0, g8 / 255.0, b8 / 255.0, a8 / 255.0))
+            else:
+                vcols.append((1.0, 1.0, 1.0, 1.0))
             if uv_off is not None:
                 u, vv = struct.unpack_from('<2f', sm.verts, o + uv_off)
                 uvs.append((u, 1.0 - vv))
             else:
                 uvs.append((0.0, 0.0))
+            if lm_uv_off is not None and lm_uv_off + 8 <= stride:
+                lu, lv = struct.unpack_from('<2f', sm.verts, o + lm_uv_off)
+                lm_uvs.append((lu, 1.0 - lv))
+            else:
+                lm_uvs.append((0.0, 0.0))
 
         if sm.is_strip:
             tris = strip_to_tris(idx, len(idx))
@@ -2059,13 +2188,13 @@ def msh_static_meshdata(filepath, opts, tex_index, cache):
         me.validate(verbose=False, clean_customdata=False)
         me.update()
         if uv_off is not None and me.polygons:
-            uvl = me.uv_layers.new(name="UVMap")
-            flat = [0.0] * (len(me.loops) * 2)
-            for li, loop in enumerate(me.loops):
-                u, vv = uvs[loop.vertex_index]
-                flat[li * 2] = u
-                flat[li * 2 + 1] = vv
-            uvl.data.foreach_set("uv", flat)
+            _set_uv_layer(me, "UVMap", uvs)
+        has_vcols = bool(color_off is not None and opts.get('import_vertex_colors', True))
+        if has_vcols:
+            has_vcols = _set_vertex_colors(me, vcols)
+        has_lm_uv = bool(lm_uv_off is not None and opts.get('import_lightmap_uv', True))
+        if has_lm_uv:
+            has_lm_uv = _set_uv_layer(me, LIGHTMAP_UV_LAYER, lm_uvs)
         if n_off is not None:
             try:
                 me.normals_split_custom_set_from_vertices(
@@ -2077,11 +2206,19 @@ def msh_static_meshdata(filepath, opts, tex_index, cache):
         sg, tex, specs, tc, pr = mats[sm.obj_index] if sm.obj_index < len(mats) \
             else ('material', '', [], 0, 1)
         tpath = tex_index.get(tex_key(tex)) if tex else None
-        me.materials.append(make_material("%s_%s" % (base_name, tex or sg), tpath,
-                                          resolve_spec(specs, tex_index), tc,
-                                          shader=sg, preset=pr,
-                                          glow_power=opts.get('glow_power', 2.0),
-                                          haze_strength=opts.get('haze_strength', 0.06)))
+        lmpath = resolve_lightmap(specs, tex_index) if has_lm_uv else None
+        mat = make_material("%s_%s" % (base_name, tex or sg), tpath,
+                            resolve_spec(specs, tex_index), tc,
+                            shader=sg, preset=pr,
+                            glow_power=opts.get('glow_power', 2.0),
+                            haze_strength=opts.get('haze_strength', 0.06),
+                            use_vertex_colors=(has_vcols and opts.get('use_vertex_colors', False)),
+                            lightmap_path=lmpath)
+        me['swe3_vertex_colors'] = bool(has_vcols)
+        me['swe3_lightmap_uv'] = bool(has_lm_uv)
+        if lmpath:
+            me['swe3_lightmap_texture'] = os.path.basename(lmpath)
+        me.materials.append(mat)
         built.append(me)
 
     cache[filepath] = built
@@ -2179,13 +2316,15 @@ def import_world_geo(path, opts, tex_index):
     for oi, o in enumerate(objs):
         stride, vdata = o['stride'], o['vdata']
         n_off = o['attrs'][1]
+        color_off = o['attrs'][2]
         uv_off = o['attrs'][3]
+        lm_uv_off = o['attrs'][4]
         for si, (idx, is_strip) in enumerate(o['subs']):
             used = sorted(set(idx))
             if not used:
                 continue
             remap = {v: i for i, v in enumerate(used)}
-            verts, norms, uvs = [], [], []
+            verts, norms, uvs, lm_uvs, vcols = [], [], [], [], []
             for v in used:
                 b = v * stride
                 x, y, z = struct.unpack_from('<3f', vdata, b)
@@ -2193,8 +2332,18 @@ def import_world_geo(path, opts, tex_index):
                 norms.append(Vector((((vdata[b+n_off] - 128) / 127.0) * sx,
                                      (vdata[b+n_off+1] - 128) / 127.0,
                                      (vdata[b+n_off+2] - 128) / 127.0)))
+                if color_off != 0xFF and color_off + 4 <= stride:
+                    r8, g8, b8, a8 = vdata[b + color_off:b + color_off + 4]
+                    vcols.append((r8 / 255.0, g8 / 255.0, b8 / 255.0, a8 / 255.0))
+                else:
+                    vcols.append((1.0, 1.0, 1.0, 1.0))
                 u, vv = struct.unpack_from('<2f', vdata, b + uv_off)
                 uvs.append((u, 1.0 - vv))
+                if lm_uv_off != 0xFF and lm_uv_off + 8 <= stride:
+                    lu, lv = struct.unpack_from('<2f', vdata, b + lm_uv_off)
+                    lm_uvs.append((lu, 1.0 - lv))
+                else:
+                    lm_uvs.append((0.0, 0.0))
             tris = strip_to_tris(idx, len(idx)) if is_strip else \
                 [(idx[i], idx[i+1], idx[i+2]) for i in range(0, len(idx) - 2, 3)]
             faces = [(remap[a], remap[b], remap[c]) for a, b, c in tris]
@@ -2216,12 +2365,13 @@ def import_world_geo(path, opts, tex_index):
             me = bpy.data.meshes.new("%s_%03d_%d" % (stem, oi, si))
             me.from_pydata(verts, [], faces)
             me.validate(verbose=False, clean_customdata=False)
-            uvl = me.uv_layers.new(name="UVMap")
-            flat = [0.0] * (len(me.loops) * 2)
-            for li, loop in enumerate(me.loops):
-                u, vv = uvs[loop.vertex_index]
-                flat[li*2], flat[li*2+1] = u, vv
-            uvl.data.foreach_set("uv", flat)
+            _set_uv_layer(me, "UVMap", uvs)
+            has_vcols = bool(color_off != 0xFF and opts.get('import_vertex_colors', True))
+            if has_vcols:
+                has_vcols = _set_vertex_colors(me, vcols)
+            has_lm_uv = bool(lm_uv_off != 0xFF and opts.get('import_lightmap_uv', True))
+            if has_lm_uv:
+                has_lm_uv = _set_uv_layer(me, LIGHTMAP_UV_LAYER, lm_uvs)
             try:
                 me.normals_split_custom_set_from_vertices(
                     [n.normalized() if n.length > 1e-6 else Vector((0, 0, 1)) for n in norms])
@@ -2234,11 +2384,24 @@ def import_world_geo(path, opts, tex_index):
             ti = o.get('tex_index', -1)
             tname = tex[ti] if 0 <= ti < len(tex) else ''
             tpath = tex_index.get(tex_key(tname)) if tname else None
-            me.materials.append(make_material("%s_%s" % (stem, tex_key(tname) or 'mat'),
-                                              tpath, None, 0,
-                                              world=True, glow_power=opts['glow_power'],
-                                              force_alpha=('TRANSPARENCY'
-                                                           if o.get('blend', 0) & 0x80 else None)))
+            lmpath = None
+            if has_lm_uv and opts.get('import_lightmap_uv', True):
+                for k, candidate in tex_index.items():
+                    if 'lightmap' in k:
+                        lmpath = candidate
+                        break
+            mat = make_material("%s_%s" % (stem, tex_key(tname) or 'mat'),
+                                tpath, None, 0,
+                                world=True, glow_power=opts['glow_power'],
+                                force_alpha=('TRANSPARENCY'
+                                             if o.get('blend', 0) & 0x80 else None),
+                                use_vertex_colors=(has_vcols and opts.get('use_vertex_colors', False)),
+                                lightmap_path=lmpath)
+            me['swe3_vertex_colors'] = bool(has_vcols)
+            me['swe3_lightmap_uv'] = bool(has_lm_uv)
+            if lmpath:
+                me['swe3_lightmap_texture'] = os.path.basename(lmpath)
+            me.materials.append(mat)
             out.append(me)
     return out
 
@@ -2469,6 +2632,9 @@ class IMPORT_OT_swe3_slp(bpy.types.Operator, ImportHelper):
     parent_empty: BoolProperty(name="Parent everything to one empty", default=True,
                                description="Lets you move, rotate or hide the whole level "
                                            "by grabbing a single object")
+    import_vertex_colors: BoolProperty(name="Import vertex colors", default=True)
+    use_vertex_colors: BoolProperty(name="Use vertex colors in materials", default=False)
+    import_lightmap_uv: BoolProperty(name="Import lightmap UV", default=True)
 
     def execute(self, context):
         opts = {
@@ -2484,6 +2650,9 @@ class IMPORT_OT_swe3_slp(bpy.types.Operator, ImportHelper):
             'recenter': self.recenter,
             'drop_to_floor': self.drop_to_floor,
             'parent_empty': self.parent_empty,
+            'import_vertex_colors': self.import_vertex_colors,
+            'use_vertex_colors': self.use_vertex_colors,
+            'import_lightmap_uv': self.import_lightmap_uv,
         }
         try:
             objs, msg = import_slp(context, self.filepath, opts)
